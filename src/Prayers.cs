@@ -5,199 +5,219 @@ using Flow.Launcher.Plugin;
 using Newtonsoft.Json.Linq;
 using Newtonsoft.Json;
 using System.Net.Http;
-using System.Threading.Tasks;
 using System.IO;
 using System.Globalization;
+using System.Text;
 
 namespace Flow.Launcher.Plugin.Azan
 {
     class Prayers
     {
-
+        private static readonly CultureInfo EnUs = CultureInfo.GetCultureInfo("en-US");
+        private const string AladhanCalendarUrl = "http://api.aladhan.com/v1/calendar";
+        private const int CurrentPrayerScore = 10000000;
 
         public JToken TimingsResponse;
 
-        private PluginInitContext _context;
+        private readonly PluginInitContext _context;
+        private readonly Settings _settings;
 
-        private Settings _settings;
-        public Dictionary<string, List<string>> PrayerTimesSorted
-        {
-            get
-            {
-                return GetPrayTime(true);
-            }
-        }
-        public Dictionary<string, List<string>> PrayerTimes
-        {
-            get
-            {
-                return GetPrayTime(false);
-            }
-        }
+        public Dictionary<string, List<string>> PrayerTimesSorted => GetPrayTime(sort: true);
+
+        public Dictionary<string, List<string>> PrayerTimes => GetPrayTime(sort: false);
 
         public string HijriDate { get; set; } = string.Empty;
 
+        private string TimingsCachePath =>
+            Path.Combine(_context.CurrentPluginMetadata.PluginDirectory, "Timings.json");
+
         internal Prayers(PluginInitContext context, Settings settings)
         {
-            CultureInfo.DefaultThreadCurrentCulture = CultureInfo.GetCultureInfo("en-US");
-            CultureInfo.DefaultThreadCurrentUICulture = CultureInfo.GetCultureInfo("en-US");
-            this._context = context;
-            this._settings = settings;
+            CultureInfo.DefaultThreadCurrentCulture = EnUs;
+            CultureInfo.DefaultThreadCurrentUICulture = EnUs;
+            _context = context;
+            _settings = settings;
             GetTimingsFromJson();
-
         }
 
         Dictionary<string, List<string>> GetPrayTime(bool sort = true)
         {
-            Dictionary<string, List<string>> _prayerTimes = new Dictionary<string, List<string>>();
-            if (TimingsResponse != null)
+            var prayerTimes = new Dictionary<string, List<string>>();
+            if (TimingsResponse == null)
+                return prayerTimes;
+
+            var today = DateTime.Now.ToString("dd-MM-yyyy", EnUs);
+            foreach (var day in GetMonthTimings())
             {
-                JToken timingsResponseMonth;
-                if (_settings.Sync != "Monthly")
-                {
-                    try
-                    {
-                        timingsResponseMonth = TimingsResponse[DateTime.Now.Month.ToString(new CultureInfo("en-US"))];
-                    }
-                    catch
-                    {
-                        timingsResponseMonth = JToken.FromObject(new object());
-                    }
-                }
-                else
-                {
-                    try
-                    {
-                        timingsResponseMonth = TimingsResponse;
-                        var isValid = timingsResponseMonth.First()["date"]["gregorian"]["date"];
-                    }
-                    catch
-                    {
-                        timingsResponseMonth = JToken.FromObject(new object());
-                    }
-                    
-                }
-                foreach (var day in timingsResponseMonth)
-                {
-                    if (day["date"]["gregorian"]["date"].ToString() == DateTime.Now.ToString("dd-MM-yyyy", new CultureInfo("en-US")))
-                    {
-                        foreach (var _pray in day["timings"].ToObject<Dictionary<string, string>>())
-                        {
-                            if (_settings.Timings.Contains(_pray.Key))
-                            {
-                                string Name;
-                                if (day["date"]["gregorian"]["weekday"]["en"].ToString() == "Friday" && _pray.Key == "Dhuhr")
-                                    Name = "Al Juma'a";
-                                else
-                                    Name = _pray.Key;
+                if (day["date"]["gregorian"]["date"].ToString() != today)
+                    continue;
 
-                                if (!_prayerTimes.ContainsKey(Name))
-                                {
-                                    _prayerTimes[Name] = new List<string>();
-                                }
-                                if (!_settings.Timeformat24)
-                                    _prayerTimes[Name].Add(DateTime.ParseExact(_pray.Value.Split("(")[0].Trim(), "HH:mm", null).ToString("hh:mm tt", new CultureInfo("en-US")));
-                                else
-                                    _prayerTimes[Name].Add(_pray.Value.Split("(")[0].Trim());
-                                string prayTimeString = _pray.Value.Split("(")[0].Trim();
-                                var dateTime = DateTime.Parse(DateTime.Now.ToShortDateString() + " " + prayTimeString);
-                                TimeSpan TimeDifference = dateTime - DateTime.Now;
-                                int Score;
-                                try
-                                {
-                                    Score = 1000000 / (int)TimeDifference.TotalMinutes;
-                                }
-                                catch (DivideByZeroException)
-                                {
-                                    Score = 10000000;
-                                }
-                                _prayerTimes[Name].Add(Score.ToString());
-                                _prayerTimes[Name].Add(TimeDifference.ToString().Split(".")[0].Replace("-", "+ "));
+                foreach (var pray in day["timings"].ToObject<Dictionary<string, string>>())
+                {
+                    if (!_settings.Timings.Contains(pray.Key))
+                        continue;
 
-                                if (Score < 0)
-                                {
-                                    if (Math.Abs(Score) > (1000000 / Convert.ToInt32(_settings.Duration)) && Name != "Imsak")
-                                    {
-                                        _prayerTimes[Name][1] = "10000000";
-                                    }
-                                    else
-                                    {
-                                        string Count = (dateTime - DateTime.Now.AddDays(-1)).ToString().Split(".")[0];
-                                        _prayerTimes[Name][2] = Count;
-                                    }
-                                }
-                            }
-                        }
-                        HijriDate = $"{day["date"]["hijri"]["day"]} {day["date"]["hijri"]["month"]["en"]} {day["date"]["hijri"]["year"]}";
-                        if (!sort)
-                            return _prayerTimes;
-                    }
+                    string name = GetDisplayName(day, pray.Key);
+                    prayerTimes[name] = BuildPrayerEntry(name, pray.Value);
                 }
-                var sortedPrayerTimes = _prayerTimes
-                                        .OrderByDescending(prayer =>
-                                        {
-                                            int value = int.Parse(prayer.Value[1]);
-                                            return value;
-                                        });
-                _prayerTimes = sortedPrayerTimes.ToDictionary(prayer => prayer.Key, prayer => prayer.Value);
+
+                HijriDate =
+                    $"{day["date"]["hijri"]["day"]} {day["date"]["hijri"]["month"]["en"]} {day["date"]["hijri"]["year"]}";
+
+                if (!sort)
+                    return prayerTimes;
             }
-            return _prayerTimes;
+
+            if (!sort)
+                return prayerTimes;
+
+            return prayerTimes
+                .OrderByDescending(prayer => int.Parse(prayer.Value[1]))
+                .ToDictionary(prayer => prayer.Key, prayer => prayer.Value);
+        }
+
+        JToken GetMonthTimings()
+        {
+            try
+            {
+                if (_settings.Sync != "Monthly")
+                    return TimingsResponse[DateTime.Now.Month.ToString(EnUs)];
+
+                // Touch first element so invalid/empty payloads fall into the catch below.
+                _ = TimingsResponse.First()["date"]["gregorian"]["date"];
+                return TimingsResponse;
+            }
+            catch
+            {
+                return JToken.FromObject(new object());
+            }
+        }
+
+        static string GetDisplayName(JToken day, string prayerKey)
+        {
+            bool isFriday = day["date"]["gregorian"]["weekday"]["en"].ToString() == "Friday";
+            return isFriday && prayerKey == "Dhuhr" ? "Al Juma'a" : prayerKey;
+        }
+
+        List<string> BuildPrayerEntry(string name, string rawTiming)
+        {
+            string prayTimeString = StripTimezoneSuffix(rawTiming);
+            string displayTime = _settings.Timeformat24
+                ? prayTimeString
+                : DateTime.ParseExact(prayTimeString, "HH:mm", null).ToString("hh:mm tt", EnUs);
+
+            var dateTime = DateTime.Parse(DateTime.Now.ToShortDateString() + " " + prayTimeString);
+            TimeSpan timeDifference = dateTime - DateTime.Now;
+            int score = ScoreFromTimeDifference(timeDifference);
+            string countdown = timeDifference.ToString().Split(".")[0].Replace("-", "+ ");
+
+            if (score < 0)
+            {
+                int durationMinutes = Convert.ToInt32(_settings.Duration);
+                bool pastDisplayWindow =
+                    Math.Abs(score) > (1000000 / durationMinutes) && name != "Imsak";
+
+                if (pastDisplayWindow)
+                    score = CurrentPrayerScore;
+                else
+                    countdown = (dateTime - DateTime.Now.AddDays(-1)).ToString().Split(".")[0];
+            }
+
+            return new List<string>
+            {
+                displayTime,
+                score.ToString(),
+                countdown
+            };
+        }
+
+        static string StripTimezoneSuffix(string rawTiming) =>
+            rawTiming.Split("(")[0].Trim();
+
+        static int ScoreFromTimeDifference(TimeSpan timeDifference)
+        {
+            try
+            {
+                return 1000000 / (int)timeDifference.TotalMinutes;
+            }
+            catch (DivideByZeroException)
+            {
+                return CurrentPrayerScore;
+            }
         }
 
         public void GetTimingsFromJson(bool force = false)
         {
             if (_settings.SyncAutomatically || force)
             {
-                JObject ResponseDates = FireAPIRequest();
-
-                if (ResponseDates.ContainsKey("data"))
+                if (TryLoadFromApi(out var data))
                 {
-                    TimingsResponse = ResponseDates["data"];
-                    File.WriteAllText(Path.Combine(_context.CurrentPluginMetadata.PluginDirectory, "Timings.json"), JsonConvert.SerializeObject(TimingsResponse));
+                    TimingsResponse = data;
+                    SaveTimingsCache(data);
                 }
                 else
                 {
-                    string jsonString = File.ReadAllText(Path.Combine(_context.CurrentPluginMetadata.PluginDirectory, "Timings.json"));
-                    TimingsResponse = JsonConvert.DeserializeObject<JToken>(jsonString);
+                    TimingsResponse = LoadTimingsCache();
                 }
-            }
-            else
-            {
-                string jsonString = File.ReadAllText(Path.Combine(_context.CurrentPluginMetadata.PluginDirectory, "Timings.json"));
-                if (string.IsNullOrEmpty(jsonString))
-                {
-                    JObject ResponseDates = FireAPIRequest();
-                    if (ResponseDates.ContainsKey("data") && ResponseDates["data"].Count() != 0)
-                    {
-                        TimingsResponse = ResponseDates["data"];
-                        File.WriteAllText(Path.Combine(_context.CurrentPluginMetadata.PluginDirectory, "Timings.json"), JsonConvert.SerializeObject(TimingsResponse));
-                        return;
-                    }
-                }
-                TimingsResponse = JsonConvert.DeserializeObject<JToken>(jsonString);
+                return;
             }
 
+            string jsonString = File.ReadAllText(TimingsCachePath);
+            if (string.IsNullOrEmpty(jsonString))
+            {
+                if (TryLoadFromApi(out var data) && data.Count() != 0)
+                {
+                    TimingsResponse = data;
+                    SaveTimingsCache(data);
+                    return;
+                }
+            }
+
+            TimingsResponse = JsonConvert.DeserializeObject<JToken>(jsonString);
+        }
+
+        bool TryLoadFromApi(out JToken data)
+        {
+            JObject response = FireAPIRequest();
+            if (response.ContainsKey("data"))
+            {
+                data = response["data"];
+                return true;
+            }
+
+            data = null;
+            return false;
+        }
+
+        void SaveTimingsCache(JToken data) =>
+            File.WriteAllText(TimingsCachePath, JsonConvert.SerializeObject(data));
+
+        JToken LoadTimingsCache()
+        {
+            string jsonString = File.ReadAllText(TimingsCachePath);
+            return JsonConvert.DeserializeObject<JToken>(jsonString);
         }
 
         public string ParseUrlTimingsForMonth()
         {
-            string apiUrl = "http://api.aladhan.com/v1/calendar";
-            string requestUrl = string.Empty;
+            var url = new StringBuilder(AladhanCalendarUrl);
+
             if (_settings.Sync == "Monthly")
-            {
-                requestUrl = $"{apiUrl}/{DateTime.Now.Year}/{DateTime.Now.Month}?latitude={_settings.Latitude}&longitude={_settings.Longitude}";
-            }
+                url.Append($"/{DateTime.Now.Year}/{DateTime.Now.Month}");
             else
-            {
-                requestUrl = $"{apiUrl}/{DateTime.Now.Year}?latitude={_settings.Latitude}&longitude={_settings.Longitude}";
-            }
-            if (!string.IsNullOrEmpty(_settings.Method))
-                requestUrl = requestUrl + $"&method={_settings.Method}";
-            if (!string.IsNullOrEmpty(_settings.Tune))
-                requestUrl = requestUrl + $"&tune={_settings.Tune}";
-            if (!string.IsNullOrEmpty(_settings.Adjustment))
-                requestUrl = requestUrl + $"&adjustment={_settings.Adjustment}";
-            return requestUrl;
+                url.Append($"/{DateTime.Now.Year}");
+
+            url.Append($"?latitude={_settings.Latitude}&longitude={_settings.Longitude}");
+            AppendQueryIfPresent(url, "method", _settings.Method);
+            AppendQueryIfPresent(url, "tune", _settings.Tune);
+            AppendQueryIfPresent(url, "adjustment", _settings.Adjustment);
+            return url.ToString();
+        }
+
+        static void AppendQueryIfPresent(StringBuilder url, string name, string value)
+        {
+            if (!string.IsNullOrEmpty(value))
+                url.Append($"&{name}={value}");
         }
 
         JObject FireAPIRequest()
@@ -211,8 +231,7 @@ namespace Flow.Launcher.Plugin.Azan
                     if (response.IsSuccessStatusCode)
                     {
                         string responseBody = response.Content.ReadAsStringAsync().Result;
-                        JObject ResponseDates = JObject.Parse(responseBody);
-                        return ResponseDates;
+                        return JObject.Parse(responseBody);
                     }
                 }
                 catch (Exception ex)
